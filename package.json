@@ -6,11 +6,12 @@
   "author": "Saeed Fadaeian",
   "main": "main.js",
   "scripts": {
-    "dist": "electron-builder --win nsis --x64 --publish never"
+    "dist": "electron-builder --win nsis --ia32 --publish never"
   },
   "devDependencies": {
-    "electron": "45.4.1",
-    "electron-builder": "26.18.0"
+    "electron": "43.8.13",
+    "electron-builder": "26.18.0",
+    "@electron/rebuild": "4.0.1"
   },
   "build": {
     "appId": "ir.saeidpix.barnameh",
