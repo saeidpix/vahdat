@@ -1,9 +1,10 @@
 'use strict';
 const fs = require('fs'), path = require('path'), zlib = require('zlib'), cp = require('child_process');
+const { randomBytes } = require('crypto');
 const { pipeline } = require('stream/promises');
 const pad = n => String(n).padStart(2, '0');
 const stamp = d => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}`;
-const RE = /^backup-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(?:-([a-z-]+))?\.db\.gz$/;
+const RE = /^backup-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(?:-([a-z-]+))?(?:-(\d{2})(\d{3})-[a-f0-9]{16})?\.db\.gz$/;
 
 function hideDir(dir) {
   if (process.platform !== 'win32') return;
@@ -16,8 +17,8 @@ function list(dir) {
   const out = [];
   for (const n of names) {
     const m = RE.exec(n); if (!m) continue;
-    const t = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
-    let size = 0; try { size = fs.statSync(path.join(dir, n)).size; } catch (_) {}
+    const t = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], Number(m[7] || 0), Number(m[8] || 0));
+    let size; try { const stat = fs.statSync(path.join(dir, n)); if (!stat.isFile()) continue; size = stat.size; } catch (_) { continue; }
     out.push({ name: n, file: path.join(dir, n), time: t.getTime(), tag: m[6] || '', size });
   }
   return out.sort((a, b) => b.time - a.time);
@@ -54,22 +55,31 @@ function checkCopy(Database, file) {
 
 async function makeBackup(store, dir, tag) {
   fs.mkdirSync(dir, { recursive: true }); hideDir(dir);
-  const name = `backup-${stamp(new Date())}${tag ? '-' + tag : ''}.db`;
-  const tmp = path.join(dir, name + '.tmp');
-  await store.db.backup(tmp);
-  const waybills = checkCopy(store.Database, tmp);
+  const now = new Date();
+  const suffix = pad(now.getSeconds()) + String(now.getMilliseconds()).padStart(3, '0') + '-' + randomBytes(8).toString('hex');
+  const name = `backup-${stamp(now)}${tag ? '-' + tag : ''}-${suffix}.db`;
   const out = path.join(dir, name + '.gz');
-  await pipeline(fs.createReadStream(tmp), zlib.createGzip({ level: 6 }), fs.createWriteStream(out));
-  fs.unlinkSync(tmp);
-  prune(dir);
-  return { file: out, size: fs.statSync(out).size, waybills };
+  const tmp = out + '.snapshot', compressed = out + '.partial';
+  try {
+    await store.db.backup(tmp);
+    const waybills = checkCopy(store.Database, tmp);
+    await pipeline(fs.createReadStream(tmp), zlib.createGzip({ level: 6 }), fs.createWriteStream(compressed, { flags: 'wx' }));
+    const size = fs.statSync(compressed).size;
+    fs.renameSync(compressed, out);
+    prune(dir);
+    return { file: out, size, waybills };
+  } finally {
+    for (const file of [tmp, compressed]) { try { fs.unlinkSync(file); } catch (_) {} }
+  }
 }
 
 // unpack a backup next to the live DB and verify it; the caller swaps files in
 async function unpackForRestore(gzFile, targetPath, Database) {
-  const tmp = targetPath + '.restoring';
-  await pipeline(fs.createReadStream(gzFile), zlib.createGunzip(), fs.createWriteStream(tmp));
-  try { checkCopy(Database, tmp); } catch (e) { try { fs.unlinkSync(tmp); } catch (_) {} throw new Error('backup is damaged'); }
+  const tmp = targetPath + '.restoring-' + randomBytes(8).toString('hex');
+  try {
+    await pipeline(fs.createReadStream(gzFile), zlib.createGunzip(), fs.createWriteStream(tmp, { flags: 'wx' }));
+    checkCopy(Database, tmp);
+  } catch (err) { try { fs.unlinkSync(tmp); } catch (_) {} throw err; }
   return tmp;
 }
 module.exports = { makeBackup, list, prune, unpackForRestore, stamp };

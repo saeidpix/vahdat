@@ -1,13 +1,14 @@
 'use strict';
-const { app, BrowserWindow, Menu, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, dialog, safeStorage } = require('electron');
 const path = require('path'), fs = require('fs'), os = require('os');
+const crypto = require('crypto');
 const __mark = s => { if (process.argv.includes('--smoke') && process.env.SMOKE_OUT) { try { require('fs').writeFileSync(process.env.SMOKE_OUT + '.stage', s); } catch (_) {} } };
 __mark('start');
 let Database;
 try { Database = require('better-sqlite3'); __mark('required'); }
 catch (e) {
   if (process.argv.includes('--smoke') && process.env.SMOKE_OUT) { try { require('fs').writeFileSync(process.env.SMOKE_OUT, JSON.stringify({ ok: false, arch: process.arch, error: 'sqlite module: ' + String(e && e.message || e) })); } catch (_) {} process.exit(1); }
-  require('electron').dialog.showErrorBox('باررسان', 'بخش ذخیره‌سازی برنامه بارگذاری نشد. برنامه را دوباره نصب کنید.\n\n' + String(e && e.message || e)); process.exit(1);
+  require('electron').dialog.showErrorBox('بارپایانه', 'بخش ذخیره‌سازی برنامه بارگذاری نشد. برنامه را دوباره نصب کنید.\n\n' + String(e && e.message || e)); process.exit(1);
 }
 const { Store } = require('./storage');
 const backup = require('./backup');
@@ -20,7 +21,7 @@ if (process.arch === 'ia32') app.commandLine.appendSwitch('in-process-gpu');
 // Keep existing installations' database path stable when the visible product name changes.
 app.setPath('userData', SMOKE ? fs.mkdtempSync(path.join(os.tmpdir(), 'avsmoke-')) : path.join(app.getPath('appData'), 'Barnameh'));
 
-let store, win, backupBusy = false;
+let store, win, cloudBackup, backupBusy = false, restoreBusy = false;
 const dbPath = () => path.join(app.getPath('userData'), 'autobenz.db');
 const settingsPath = () => path.join(app.getPath('userData'), 'backup-settings.json');
 const upgradeDir = () => path.join(app.getPath('userData'), 'upgrade-backups');
@@ -39,19 +40,25 @@ function applySeqGuard() {
 }
 const defaults = () => ({ enabled: true, intervalMinutes: 60, dir: path.join(app.getPath('userData'), 'backups'), lastOk: null, lastError: null, lastFile: null });
 function readSettings() { try { return { ...defaults(), ...JSON.parse(fs.readFileSync(settingsPath(), 'utf8')) }; } catch (_) { return defaults(); } }
-function writeSettings(s) { fs.writeFileSync(settingsPath(), JSON.stringify(s, null, 1)); }
+function writeSettings(s) {
+  const target = settingsPath(), temp = target + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify(s, null, 1));
+  fs.renameSync(temp, target);
+}
 
 async function runBackup(tag) {
-  if (backupBusy) return { ok: false, error: 'busy' };
+  if (backupBusy || (restoreBusy && tag !== 'pre-restore')) return { ok: false, error: 'busy' };
   backupBusy = true;
   const s = readSettings();
   try {
     const r = await backup.makeBackup(store, s.dir, tag);
-    s.lastOk = Date.now(); s.lastError = null; s.lastFile = r.file; writeSettings(s);
+    writeSettings({ ...readSettings(), lastOk: Date.now(), lastError: null, lastFile: r.file });
     return { ok: true, ...r };
   } catch (e) {
-    s.lastError = String(e && e.message || e); s.lastErrorAt = Date.now(); writeSettings(s);
-    return { ok: false, error: s.lastError };
+    const error = String(e && e.message || e);
+    try { writeSettings({ ...readSettings(), lastError: error, lastErrorAt: Date.now() }); }
+    catch (settingsError) { console.error('backup settings', settingsError); }
+    return { ok: false, error };
   } finally { backupBusy = false; }
 }
 function schedule() {
@@ -107,9 +114,13 @@ function backupState() {
 // Before an updated app can change existing data, keep and verify a recoverable snapshot.
 async function protectUpgrade(hadDatabase) {
   const version = app.getVersion();
-  let previous = '';
-  try { previous = JSON.parse(fs.readFileSync(versionPath(), 'utf8')).version || ''; } catch (_) {}
-  if (previous === version) return;
+  const files = ['main.js', 'preload.js', 'storage.js', 'backup.js', 'updater.js', 'cloud-backup.js', 'remote-backup-upload.js', 'remote-backup-ftps.js', 'remote-backup-crypto.js', 'app/index.html'];
+  const digest = crypto.createHash('sha256');
+  for (const file of files) { const source = path.join(__dirname, file); if (fs.existsSync(source)) digest.update(file).update(fs.readFileSync(source)); }
+  const fingerprint = digest.digest('hex');
+  let previous = {};
+  try { previous = JSON.parse(fs.readFileSync(versionPath(), 'utf8')); } catch (_) {}
+  if (previous.version === version && previous.fingerprint === fingerprint) return;
   if (hadDatabase) {
     const dir = upgradeDir();
     fs.mkdirSync(dir, { recursive: true });
@@ -122,12 +133,12 @@ async function protectUpgrade(hadDatabase) {
     }
   }
   const temp = versionPath() + '.tmp';
-  fs.writeFileSync(temp, JSON.stringify({ version }));
+  fs.writeFileSync(temp, JSON.stringify({ version, fingerprint }));
   fs.renameSync(temp, versionPath());
 }
 
 async function backupBeforeUpdate() {
-  if (backupBusy) throw new Error('پشتیبان دیگری در حال اجراست؛ دوباره تلاش کنید.');
+  if (backupBusy || restoreBusy) throw new Error('پشتیبان‌گیری یا بازیابی دیگری در حال اجراست؛ دوباره تلاش کنید.');
   backupBusy = true;
   try {
     const dir = upgradeDir();
@@ -141,6 +152,33 @@ async function backupBeforeUpdate() {
   } finally { backupBusy = false; }
 }
 
+async function restoreBackupFile(file) {
+  if (restoreBusy || backupBusy) return { ok: false, error: 'پشتیبان‌گیری یا بازیابی دیگری در حال اجراست.' };
+  restoreBusy = true;
+  let tmp = null, closed = false, oldFile = null;
+  try {
+    tmp = await backup.unpackForRestore(file, dbPath(), Database);
+    const pre = await runBackup('pre-restore');
+    if (!pre.ok) throw new Error('قبل از بازگردانی بکاپ ایمنی ساخته نشد: ' + pre.error);
+    const verified = await backup.unpackForRestore(pre.file, path.join(app.getPath('userData'), 'pre-restore-check-' + process.pid), Database);
+    fs.unlinkSync(verified);
+    store.close(); closed = true;
+    for (const ext of ['-wal', '-shm']) { try { fs.unlinkSync(dbPath() + ext); } catch (_) {} }
+    oldFile = dbPath() + '.before-restore-' + Date.now();
+    fs.renameSync(dbPath(), oldFile);
+    try { fs.renameSync(tmp, dbPath()); tmp = null; }
+    catch (err) { fs.renameSync(oldFile, dbPath()); oldFile = null; throw err; }
+    app.relaunch(); app.exit(0); return { ok: true };
+  } catch (e) {
+    if (tmp) { try { fs.unlinkSync(tmp); } catch (_) {} }
+    if (closed) {
+      try { if (!fs.existsSync(dbPath()) && oldFile) fs.renameSync(oldFile, dbPath()); if (!fs.existsSync(dbPath())) throw new Error('فایل اصلی پایگاه داده در دسترس نیست'); store = new Store(dbPath(), Database); }
+      catch (reopenError) { return { ok: false, error: 'بازگردانی ناموفق بود و برنامه باید بسته شود؛ نسخه قبلی در پوشه اطلاعات محفوظ است: ' + String(reopenError.message || reopenError) }; }
+    }
+    return { ok: false, error: String(e && e.message || e) };
+  } finally { restoreBusy = false; }
+}
+
 function registerIpc() {
   const { createUpdater } = require('./updater');
   const { autoUpdater } = require('electron-updater');
@@ -150,17 +188,43 @@ function registerIpc() {
     notify: state => { if (win && !win.isDestroyed()) win.webContents.send('updates:state', state); }
   });
   const validUpdateSender = e => win && e.sender === win.webContents;
+  ipcMain.handle('cloud:state', e => validUpdateSender(e) ? cloudBackup.state() : null);
+  ipcMain.handle('cloud:configure', (e, input) => validUpdateSender(e) ? cloudBackup.configure(input) : null);
+  ipcMain.handle('cloud:schedule', (e, input) => validUpdateSender(e) ? cloudBackup.setSchedule(input) : null);
+  ipcMain.handle('cloud:run', e => validUpdateSender(e) ? cloudBackup.run({ force: true }) : null);
+  ipcMain.handle('cloud:list', e => validUpdateSender(e) ? cloudBackup.list() : null);
+  ipcMain.handle('cloud:restore', async (e, id) => {
+    if (!validUpdateSender(e)) return { ok: false, error: 'دسترسی نامعتبر است.' };
+    let file;
+    try {
+      win.setEnabled(false);
+      file = await cloudBackup.prepareRestore(id);
+      return await restoreBackupFile(file);
+    } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
+    finally { if (file) { try { fs.unlinkSync(file); } catch (_) {} } if (win && !win.isDestroyed()) win.setEnabled(true); }
+  });
   ipcMain.handle('updates:state', e => validUpdateSender(e) ? updates.getState() : null);
   ipcMain.handle('updates:check', e => validUpdateSender(e) ? updates.check() : null);
   ipcMain.handle('updates:download', e => validUpdateSender(e) ? updates.download() : null);
   ipcMain.handle('updates:install', e => validUpdateSender(e) ? updates.install() : null);
   ipcMain.on('kv:all', e => { e.returnValue = store.getAll(); });
   const fail = (e, err) => { console.error('storage', err); try { e.sender.send('kv:error', String(err && err.message || err)); } catch (_) {} };
-  ipcMain.on('kv:set', (e, k, v) => { try { store.set(k, v); if (k === SEQ_KEY) guardSeq(v); } catch (err) { fail(e, err); } });
-  ipcMain.on('kv:remove', (e, k) => { try { store.remove(k); } catch (err) { fail(e, err); } });
+  ipcMain.on('kv:set', (e, k, v) => { try { store.set(k, v); if (k === SEQ_KEY) guardSeq(v); e.returnValue = { ok: true }; } catch (err) { fail(e, err); e.returnValue = { ok: false, error: String(err && err.message || err) }; } });
+  ipcMain.on('kv:set-many', (e, entries) => {
+    try {
+      if (!validUpdateSender(e) || !Array.isArray(entries) || entries.length > 4 ||
+          entries.some(pair => !Array.isArray(pair) || pair.length !== 2 || pair.some(value => typeof value !== 'string'))) {
+        throw new Error('Invalid storage transaction');
+      }
+      store.setMany(entries);
+      for (const [key, value] of entries) if (key === SEQ_KEY) guardSeq(value);
+      e.returnValue = { ok: true };
+    } catch (err) { fail(e, err); e.returnValue = { ok: false, error: String(err && err.message || err) }; }
+  });
+  ipcMain.on('kv:remove', (e, k) => { try { store.remove(k); e.returnValue = { ok: true }; } catch (err) { fail(e, err); e.returnValue = { ok: false, error: String(err && err.message || err) }; } });
   // native, synchronous confirm/alert: avoids the Electron/Windows problem where inputs stop accepting focus after window.confirm()
-  ipcMain.on('dlg:confirm', (e, msg) => { e.returnValue = dialog.showMessageBoxSync(win, { type: 'question', buttons: ['بله', 'خیر'], defaultId: 0, cancelId: 1, noLink: true, title: 'باررسان', message: String(msg || '') }) === 0; });
-  ipcMain.on('dlg:alert', (e, msg) => { dialog.showMessageBoxSync(win, { type: 'info', buttons: ['متوجه شدم'], noLink: true, title: 'باررسان', message: String(msg || '') }); e.returnValue = true; });
+  ipcMain.on('dlg:confirm', (e, msg) => { e.returnValue = dialog.showMessageBoxSync(win, { type: 'question', buttons: ['بله', 'خیر'], defaultId: 0, cancelId: 1, noLink: true, title: 'بارپایانه', message: String(msg || '') }) === 0; });
+  ipcMain.on('dlg:alert', (e, msg) => { dialog.showMessageBoxSync(win, { type: 'info', buttons: ['متوجه شدم'], noLink: true, title: 'بارپایانه', message: String(msg || '') }); e.returnValue = true; });
   // Print only the app window to the Windows default printer, without a dialog.
   ipcMain.handle('waybill:print-silent', e => new Promise(resolve => {
     if (!win || e.sender !== win.webContents) return resolve({ ok: false, error: 'invalid sender' });
@@ -186,31 +250,74 @@ function registerIpc() {
     const s = readSettings();
     const resolved = path.resolve(file);
     if (![path.resolve(s.dir), path.resolve(upgradeDir())].includes(path.dirname(resolved)) || !/\.db\.gz$/.test(resolved)) return { ok: false, error: 'فایل بکاپ معتبر نیست.' };
-    try {
-      const tmp = await backup.unpackForRestore(resolved, dbPath(), Database);
-      const pre = await runBackup('pre-restore');
-      if (!pre.ok) { fs.unlinkSync(tmp); return { ok: false, error: 'قبل از بازگردانی بکاپ ایمنی ساخته نشد: ' + pre.error }; }
-      store.close();
-      for (const ext of ['-wal', '-shm']) { try { fs.unlinkSync(dbPath() + ext); } catch (_) {} }
-      fs.renameSync(dbPath(), dbPath() + '.before-restore-' + Date.now());
-      fs.renameSync(tmp, dbPath());
-      try { // keep only the 3 newest pre-restore copies of the live database
-        const dir = path.dirname(dbPath()), base = path.basename(dbPath()) + '.before-restore-';
-        fs.readdirSync(dir).filter(n => n.startsWith(base)).sort().reverse().slice(3).forEach(n => { try { fs.unlinkSync(path.join(dir, n)); } catch (_) {} });
-      } catch (_) {}
-      app.relaunch(); app.exit(0);
-      return { ok: true };
-    } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+    return restoreBackupFile(resolved);
   });
 }
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 1366, height: 820, show: false, title: 'باررسان', autoHideMenuBar: true,
+    width: 1366, height: 820, show: false, title: 'بارپایانه', autoHideMenuBar: false,
     icon: path.join(__dirname, 'build', 'icon.png'),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: false, nodeIntegration: false, sandbox: false, spellcheck: false }
   });
-  Menu.setApplicationMenu(null);
+  const sendMenuCommand = command => {
+    if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed())
+      win.webContents.send('app-menu:command', command);
+  };
+  const go = section => ({ click: () => sendMenuCommand(`section:${section}`) });
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { label: 'File', submenu: [
+      { label: 'بارنامه جدید', accelerator: 'Ctrl+N', click: () => sendMenuCommand('new-waybill') },
+      { label: 'بارنامه‌های قبلی', click: () => sendMenuCommand('past-waybills') },
+      { type: 'separator' },
+      { role: 'quit', label: 'خروج از بارپایانه' }
+    ] },
+    { label: 'Edit', submenu: [
+      { role: 'undo' }, { role: 'redo' }, { type: 'separator' },
+      { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'delete' },
+      { type: 'separator' }, { role: 'selectAll' }, { type: 'separator' },
+      { label: 'تنظیمات…', accelerator: 'Ctrl+,', click: () => sendMenuCommand('section:تنظیمات') }
+    ] },
+    { label: 'View', submenu: [
+      { label: 'داشبورد اصلی', click: () => sendMenuCommand('dashboard') },
+      { type: 'separator' },
+      { label: 'صدور بارنامه', accelerator: 'F2', ...go('صدور بارنامه') },
+      { label: 'تحویل به راننده', accelerator: 'F3', ...go('تحویل به راننده') },
+      { label: 'دریافت در مقصد', accelerator: 'F4', ...go('دریافت در مقصد') },
+      { label: 'ترخیص بار', accelerator: 'F5', ...go('ترخیص بار') },
+      { label: 'جستجو و پیگیری', accelerator: 'F6', ...go('جستجو و پیگیری') },
+      { label: 'گزارش‌ها', accelerator: 'F7', ...go('گزارش‌ها') },
+      { label: 'انتخاب گزارش', submenu: [
+        { label: 'بارهای دست راننده', click: () => sendMenuCommand('report:list') },
+        { label: 'همهٔ بارنامه‌ها', click: () => sendMenuCommand('report:all') },
+        { label: 'بارهای در مسیر و منتظر ترخیص', click: () => sendMenuCommand('report:status') },
+        { type: 'separator' },
+        { label: 'بارهای ارسالی', click: () => sendMenuCommand('report:sent') },
+        { label: 'بارهای دریافتی', click: () => sendMenuCommand('report:received') },
+        { label: 'خلاصهٔ گزارش', click: () => sendMenuCommand('report:summary') },
+        { label: 'عملکرد کاربران و رانندگان', click: () => sendMenuCommand('report:performance') },
+        { label: 'مشتریان پرتکرار', click: () => sendMenuCommand('report:customers') },
+        { label: 'گزارش مسیرها', click: () => sendMenuCommand('report:routes') },
+        { label: 'مشخصات بسته‌ها', click: () => sendMenuCommand('report:packages') },
+        { label: 'دریافتی و مانده', click: () => sendMenuCommand('report:collections') },
+        { label: 'ویرایش‌ها و ابطال‌ها', click: () => sendMenuCommand('report:audit') }
+      ] },
+      { label: 'گزارش مالی', ...go('گزارش مالی') },
+      { label: 'تنظیمات برنامه', accelerator: 'F8', ...go('تنظیمات') },
+      { type: 'separator' }, { role: 'reload' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
+      { type: 'separator' }, { role: 'togglefullscreen' }
+    ] },
+    { label: 'Help', submenu: [
+      { label: 'راهنمای کلیدهای میانبر', click: () => dialog.showMessageBox(win, {
+        type: 'info', title: 'راهنمای بارپایانه', buttons: ['بستن'], noLink: true,
+        message: 'کلیدهای میانبر بارپایانه', detail: 'F2 صدور بارنامه\nF3 تحویل به راننده\nF4 دریافت در مقصد\nF5 ترخیص بار\nF6 جستجو و پیگیری\nF7 گزارش‌ها\nF8 تنظیمات برنامه'
+      }) },
+      { label: 'درباره بارپایانه', click: () => dialog.showMessageBox(win, {
+        type: 'info', title: 'درباره بارپایانه', buttons: ['بستن'], noLink: true,
+        message: 'بارپایانه', detail: `سیستم مدیریت بارنامه و تحویل بار\nنسخه ${app.getVersion()}`
+      }) }
+    ] }
+  ]));
   // the window must never leave the app page (a dropped file or a stray link would replace the whole program)
   win.webContents.on('will-navigate', (e, url) => { if (url.split('#')[0] !== win.webContents.getURL().split('#')[0]) e.preventDefault(); });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -226,17 +333,19 @@ async function smokeUpdater() {
   const bytes = fs.readFileSync(changedInstaller), oldBlockmap = fs.readFileSync(installer + '.blockmap'), newBlockmap = fs.readFileSync(changedInstaller + '.blockmap');
   const hash = crypto.createHash('sha512').update(bytes).digest('base64');
   const arch = process.arch, oldLocal = process.env.LOCALAPPDATA;
+  const [major, minor, patch] = app.getVersion().split('.').map(Number);
+  const nextVersion = [major, minor, patch + 1].join('.');
   process.env.LOCALAPPDATA = app.getPath('userData');
   let server, servedBytes = 0; const sockets = new Set();
   try {
     server = http.createServer((req, res) => {
       const pathname = req.url.split('?')[0];
       if (pathname.startsWith('/latest-')) {
-        const url = 'http://127.0.0.1:' + server.address().port + '/v1.0.4/Barresan-Setup-1.0.4-' + arch + '.exe';
-        const body = 'version: 1.0.4\nfiles:\n  - url: ' + url + '\n    sha512: ' + hash + '\n    size: ' + bytes.length + '\npath: ' + url + '\nsha512: ' + hash + '\n';
+        const url = 'http://127.0.0.1:' + server.address().port + '/v' + nextVersion + '/BarPayaneh-Setup-' + nextVersion + '-' + arch + '.exe';
+        const body = 'version: ' + nextVersion + '\nfiles:\n  - url: ' + url + '\n    sha512: ' + hash + '\n    size: ' + bytes.length + '\npath: ' + url + '\nsha512: ' + hash + '\n';
         res.writeHead(200, { 'Content-Type': 'text/yaml' }); res.end(body);
       } else if (pathname.endsWith('.blockmap')) {
-        const map = pathname.includes('/v1.0.4/') ? newBlockmap : oldBlockmap;
+        const map = pathname.includes('/v' + nextVersion + '/') ? newBlockmap : oldBlockmap;
         res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': map.length }); res.end(map);
       } else if (pathname.endsWith('.exe')) {
         const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
@@ -324,11 +433,23 @@ else app.whenReady().then(async () => {
   if (SMOKE) return smoke();
   try { await protectUpgrade(hadDatabase); }
   catch (e) {
-    dialog.showErrorBox('باررسان', 'پشتیبان ایمنی پیش از به‌روزرسانی ساخته یا بررسی نشد؛ برنامه برای محافظت از اطلاعات باز نمی‌شود. فضای دیسک و دسترسی پوشه اطلاعات را بررسی کنید.\n\n' + String(e && e.message || e));
+    dialog.showErrorBox('بارپایانه', 'پشتیبان ایمنی پیش از به‌روزرسانی ساخته یا بررسی نشد؛ برنامه برای محافظت از اطلاعات باز نمی‌شود. فضای دیسک و دسترسی پوشه اطلاعات را بررسی کنید.\n\n' + String(e && e.message || e));
     try { store.close(); } catch (_) {}
     app.exit(1); return;
   }
-  applySeqGuard(); registerIpc(); createWindow(); autoBackupDir().catch(() => {}); schedule();
+  applySeqGuard();
+  cloudBackup = require('./cloud-backup').createCloudBackup({
+    userData: app.getPath('userData'), safeStorage,
+    makeSnapshot: async dir => {
+      if (backupBusy || restoreBusy) throw new Error('پشتیبان‌گیری یا بازیابی دیگری در حال اجراست.');
+      backupBusy = true;
+      try { return await backup.makeBackup(store, dir, 'cloud'); }
+      finally { backupBusy = false; }
+    }
+  });
+  registerIpc(); createWindow(); autoBackupDir().catch(() => {}); schedule();
+  setTimeout(() => cloudBackup.run().catch(console.error), 20000);
+  setInterval(() => cloudBackup.run().catch(console.error), 5 * 60000);
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
 });
 app.on('window-all-closed', () => { try { store && store.close(); } catch (_) {} app.quit(); });

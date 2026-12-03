@@ -1,7 +1,7 @@
 {
   "name": "barnameh",
-  "productName": "Barresan",
-  "version": "1.0.3",
+  "productName": "BarPayaneh",
+  "version": "1.0.2",
   "description": "Waybill management software",
   "author": "Saeed Fadaeian",
   "main": "main.js",
@@ -9,12 +9,12 @@
     "dist": "electron-builder --win nsis --x64 --publish never"
   },
   "devDependencies": {
-    "electron": "22.3.27",
-    "electron-builder": "24.13.3"
+    "electron": "45.4.1",
+    "electron-builder": "26.18.0"
   },
   "build": {
     "appId": "ir.saeidpix.barnameh",
-    "productName": "Barresan",
+    "productName": "BarPayaneh",
     "files": [
       "main.js",
       "preload.js",
@@ -22,7 +22,11 @@
       "backup.js",
       "app/**",
       "build/icon.png",
-      "updater.js"
+      "updater.js",
+      "cloud-backup.js",
+      "remote-backup-upload.js",
+      "remote-backup-ftps.js",
+      "remote-backup-crypto.js"
     ],
     "directories": {
       "output": "dist"
@@ -38,8 +42,8 @@
       "deleteAppDataOnUninstall": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "باررسان",
-      "artifactName": "Barresan-Setup-${version}-${arch}.exe",
+      "shortcutName": "بارپایانه",
+      "artifactName": "BarPayaneh-Setup-${version}-${arch}.exe",
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
       "language": "1065"
@@ -57,7 +61,8 @@
     ]
   },
   "dependencies": {
-    "better-sqlite3": "9.6.0",
-    "electron-updater": "6.2.0"
+    "basic-ftp": "6.2.6",
+    "better-sqlite3": "13.2.0",
+    "electron-updater": "6.8.11"
   }
 }
