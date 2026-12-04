@@ -52,10 +52,26 @@ class Store {
     this.stmt.kvSet.run(key, String(value));
   }
 
+  setMany(entries) {
+    const previousOrder = this.order;
+    const previousCache = this.cache;
+    if (entries.some(([key]) => key === WAYBILLS_KEY)) {
+      this.cache = new Map([...previousCache].map(([id, row]) => [id, { ...row }]));
+    }
+    try {
+      this.db.transaction(() => {
+        for (const [key, value] of entries) this.set(key, value);
+      })();
+    } catch (err) {
+      this.order = previousOrder;
+      this.cache = previousCache;
+      throw err;
+    }
+  }
+
   _setWaybills(value) {
-    let arr;
-    try { arr = JSON.parse(value); } catch (_) { return; }
-    if (!Array.isArray(arr)) return;
+    const arr = JSON.parse(value);
+    if (!Array.isArray(arr)) throw new Error('Invalid waybill list');
     const items = [];
     const seen = new Set();
     for (const r of arr) {
